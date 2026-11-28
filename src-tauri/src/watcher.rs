@@ -113,6 +113,18 @@ fn run_start_watcher(state: Arc<WatchState>, app: tauri::AppHandle) {
     }
 }
 
+/// Executable path per PID, kept between scans while watched folders exist: a
+/// folder can only be matched by path, and resolving it takes an OpenProcess
+/// round-trip, so each process is looked up once rather than on every scan.
+/// The image name is kept alongside, so a PID reused by another program is
+/// looked up afresh. An empty path means the process refused the query.
+#[cfg(windows)]
+static EXE_PATHS: Mutex<Option<ExePathCache>> = Mutex::new(None);
+
+/// PID → (image name as UTF-16, executable path).
+#[cfg(windows)]
+type ExePathCache = std::collections::HashMap<u32, (Vec<u16>, String)>;
+
 /// One pass over the process list: retires watched PIDs that are gone and
 /// registers watched processes that aren't tracked yet.
 ///
@@ -128,23 +140,54 @@ fn scan_once(state: &Arc<WatchState>, app: &tauri::AppHandle) {
 
     let _scan = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let watched: Vec<crate::process_watcher::WatchedProcess> = {
-        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.watched_processes.clone()
-    };
+    let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let folders = &cfg.watched_folders;
+
+    let mut path_cache = EXE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    if folders.is_empty() {
+        *path_cache = None;
+    }
 
     // Almost every process is irrelevant: names are compared as the raw UTF-16
     // the snapshot holds, so only a name match costs an allocation (and, below,
-    // the OpenProcess round-trip an exe-path lookup takes).
+    // the OpenProcess round-trip an exe-path lookup takes). Watched folders
+    // need every process's path, which the cache keeps to one lookup each.
     let mut current_pids: HashSet<u32> = HashSet::with_capacity(512);
-    let mut candidates: Vec<(u32, String)> = Vec::new();
+    let mut candidates: Vec<(u32, String, Option<String>)> = Vec::new();
     let fast = FAST_DETECTION.load(Ordering::Relaxed);
     let complete = for_each_process_with(fast, |pid, name| {
         current_pids.insert(pid);
-        if watched.iter().any(|w| wide_eq_ignore_ascii_case(name, w.name())) {
-            candidates.push((pid, String::from_utf16_lossy(name)));
+        if cfg
+            .watched_processes
+            .iter()
+            .any(|w| wide_eq_ignore_ascii_case(name, w.name()))
+        {
+            candidates.push((pid, String::from_utf16_lossy(name), None));
+            return;
+        }
+        if folders.is_empty() || pid == 0 {
+            return;
+        }
+        let cache = path_cache.get_or_insert_with(Default::default);
+        let fresh = cache.get(&pid).is_some_and(|(n, _)| n.as_slice() == name);
+        if !fresh {
+            let exe = exe_path_from_pid(pid).unwrap_or_default();
+            cache.insert(pid, (name.to_vec(), exe));
+        }
+        let exe = &cache[&pid].1;
+        if !exe.is_empty() {
+            let name = String::from_utf16_lossy(name);
+            if folders.iter().any(|f| f.matches(&name, exe)) {
+                candidates.push((pid, name, Some(exe.clone())));
+            }
         }
     });
+    if let Some(cache) = path_cache.as_mut() {
+        if complete {
+            cache.retain(|pid, _| current_pids.contains(pid));
+        }
+    }
+    drop(path_cache);
     // A failed snapshot says nothing about what is running; acting on it would
     // retire every watched process.
     if !complete {
@@ -174,14 +217,14 @@ fn scan_once(state: &Arc<WatchState>, app: &tauri::AppHandle) {
     }
 
     let tracked: HashSet<u32> = state.running_pids().into_iter().collect();
-    for (pid, name) in candidates {
+    for (pid, name, exe) in candidates {
         // A process can still be listed for a moment after it has terminated.
         // Registering it then would raise the Hz for something that is gone.
         if !tracked.contains(&pid) && has_exited(pid) {
             continue;
         }
-        let exe = exe_path_from_pid(pid).unwrap_or_default();
-        if watched.iter().any(|w| w.matches(&name, &exe)) {
+        let exe = exe.unwrap_or_else(|| exe_path_from_pid(pid).unwrap_or_default());
+        if cfg.claim(&name, &exe).is_some() {
             // Idempotent for a PID that is already tracked, and it picks up an
             // entry that was disabled when the process was first seen.
             register_process(state, app, &name, &exe, pid);
@@ -345,10 +388,12 @@ fn is_zombie(pid: u32) -> bool {
 /// Every process's `comm` is read on every pass, even for PIDs seen before:
 /// a process changes its name when it `exec`s (a launcher script turning into
 /// the game keeps its PID), so remembering a PID as "not watched" would miss
-/// it. What is saved is the `exe` symlink lookup, which only candidates get.
+/// it. What is saved is the `exe` symlink lookup, which only candidates get —
+/// unless folders are watched, which can only be matched by that path.
 #[cfg(target_os = "linux")]
 fn scan_proc(
     watched: &[crate::process_watcher::WatchedProcess],
+    folders: &[crate::process_watcher::WatchedFolder],
     skip: &HashSet<u32>,
 ) -> Option<(HashSet<u32>, Vec<ProcInfo>)> {
     let entries = std::fs::read_dir("/proc").ok()?;
@@ -367,12 +412,14 @@ fn scan_proc(
         let Some(comm) = read_comm(pid, &mut path, &mut buf) else {
             continue;
         };
-        if !watched.iter().any(|w| comm_may_match(comm, w.name())) || is_zombie(pid) {
+        if folders.is_empty() && !watched.iter().any(|w| comm_may_match(comm, w.name())) {
             continue;
         }
         let exe_path = exe_path_linux(pid);
         let name = untruncated_name(comm, &exe_path);
-        if watched.iter().any(|w| w.matches(&name, &exe_path)) {
+        let hit = watched.iter().any(|w| w.matches(&name, &exe_path))
+            || folders.iter().any(|f| f.matches(&name, &exe_path));
+        if hit && !is_zombie(pid) {
             matches.push(ProcInfo { pid, name, exe_path });
         }
     }
@@ -385,15 +432,14 @@ fn scan_proc(
 fn scan_once(state: &Arc<WatchState>, app: &tauri::AppHandle) {
     let _scan = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let watched: Vec<crate::process_watcher::WatchedProcess> = {
-        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.watched_processes.clone()
-    };
+    let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Processes already counted as running need no second look.
     let tracked: HashSet<u32> = state.running_pids().into_iter().collect();
     // An unreadable /proc says nothing about what is running; acting on it
     // would retire every watched process.
-    let Some((current_pids, matches)) = scan_proc(&watched, &tracked) else {
+    let Some((current_pids, matches)) =
+        scan_proc(&cfg.watched_processes, &cfg.watched_folders, &tracked)
+    else {
         return;
     };
 
@@ -730,19 +776,19 @@ mod tests {
         let exe = own_exe();
         let base = std::path::Path::new(&exe).file_name().unwrap().to_string_lossy().into_owned();
 
-        let (pids, matches) = scan_proc(&[named(&base)], &HashSet::new()).unwrap();
+        let (pids, matches) = scan_proc(&[named(&base)], &[], &HashSet::new()).unwrap();
         assert!(pids.contains(&pid));
         let me = matches.iter().find(|p| p.pid == pid).expect("own process not matched");
         assert_eq!(me.name, base);
         assert_eq!(me.exe_path, exe);
 
         // A tracked PID is listed but not matched again.
-        let (pids, matches) = scan_proc(&[named(&base)], &HashSet::from([pid])).unwrap();
+        let (pids, matches) = scan_proc(&[named(&base)], &[], &HashSet::from([pid])).unwrap();
         assert!(pids.contains(&pid));
         assert!(matches.iter().all(|p| p.pid != pid));
 
         // Nothing matches a name no process has.
-        let (_, matches) = scan_proc(&[named("no-such-process-xyz")], &HashSet::new()).unwrap();
+        let (_, matches) = scan_proc(&[named("no-such-process-xyz")], &[], &HashSet::new()).unwrap();
         assert!(matches.is_empty());
     }
 
@@ -756,7 +802,7 @@ mod tests {
             .unwrap();
         let pid = child.id();
         let matched = |name: &str| {
-            let (_, m) = scan_proc(&[named(name)], &HashSet::new()).unwrap();
+            let (_, m) = scan_proc(&[named(name)], &[], &HashSet::new()).unwrap();
             m.iter().any(|p| p.pid == pid)
         };
 
@@ -789,7 +835,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let (pids, matches) = scan_proc(&[named("true")], &HashSet::new()).unwrap();
+        let (pids, matches) = scan_proc(&[named("true")], &[], &HashSet::new()).unwrap();
         let _ = child.wait();
 
         assert!(zombie, "child never became a zombie");

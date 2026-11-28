@@ -332,9 +332,84 @@ impl WatchedProcess {
     }
 }
 
+/// A folder whose executables all count as watched — a game library such as
+/// `steamapps\common` — except the ones excluded by file name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchedFolder {
+    pub path: String,
+    /// File names of executables inside the folder that never trigger a switch
+    /// (launchers, crash reporters, anti-cheat helpers).
+    #[serde(default)]
+    pub excluded: Vec<String>,
+}
+
+/// Lowercased chars of a path with both separators read as one.
+fn path_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .flat_map(char::to_lowercase)
+}
+
+impl WatchedFolder {
+    /// Unique key in the running/counts maps and for pausing and overrides.
+    /// No executable name contains a `:` on Windows, so it can't collide with
+    /// a process entry's key.
+    pub fn key(&self) -> String {
+        format!("folder:{}", self.path.to_lowercase())
+    }
+
+    /// The folder path without trailing separators — except for a filesystem
+    /// root such as `/`, which is nothing but a separator and stays one.
+    fn root(&self) -> &str {
+        let trimmed = self.path.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            self.path.get(..1).unwrap_or("")
+        } else {
+            trimmed
+        }
+    }
+
+    /// True if `exe_path` lies anywhere below this folder. Case and separator
+    /// style don't matter; `C:\Games` does not enclose `C:\GamesOld\x.exe`.
+    fn encloses(&self, exe_path: &str) -> bool {
+        let root = self.root();
+        if root.is_empty() {
+            return false;
+        }
+        let (Some(head), Some(rest)) = (exe_path.get(..root.len()), exe_path.get(root.len()..))
+        else {
+            return false;
+        };
+        if !path_chars(head).eq(path_chars(root)) {
+            return false;
+        }
+        // `/` already ends in the separator the rest would otherwise start with.
+        if root.ends_with(['/', '\\']) {
+            return !rest.is_empty();
+        }
+        rest.len() > 1 && rest.starts_with(['/', '\\'])
+    }
+
+    /// True if the process is excluded, by its own name or its file's.
+    fn excludes(&self, proc_name: &str, exe_path: &str) -> bool {
+        let file = exe_path.rsplit(['/', '\\']).next().unwrap_or("");
+        self.excluded
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(proc_name) || e.eq_ignore_ascii_case(file))
+    }
+
+    /// True if this folder watches the given process.
+    pub fn matches(&self, proc_name: &str, exe_path: &str) -> bool {
+        self.encloses(exe_path) && !self.excludes(proc_name, exe_path)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct WatchConfig {
     pub watched_processes: Vec<WatchedProcess>,
+    /// Folders whose executables all count as watched.
+    #[serde(default)]
+    pub watched_folders: Vec<WatchedFolder>,
     /// Device name → global profile. Sorted, so "first enabled monitor" is
     /// stable across the backend and the UI.
     #[serde(default)]
@@ -395,6 +470,42 @@ impl WatchConfig {
         self.disabled_processes.iter().any(|d| d == key)
     }
 
+    /// Keys of every entry: watched processes, then watched folders.
+    pub fn entry_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.watched_processes
+            .iter()
+            .map(WatchedProcess::key)
+            .chain(self.watched_folders.iter().map(WatchedFolder::key))
+    }
+
+    /// Key of the entry a process counts under, or `None` if it doesn't count.
+    ///
+    /// A process entry that names the process claims it outright, even while
+    /// paused: its own settings were set on purpose, and pausing it must not
+    /// quietly hand the game to its folder's settings instead. Folders only
+    /// take what no process entry names; of nested folders the deepest wins.
+    pub fn claim(&self, name: &str, exe_path: &str) -> Option<String> {
+        let mut listed = false;
+        for p in &self.watched_processes {
+            if p.matches(name, exe_path) {
+                let key = p.key();
+                if !self.is_disabled(&key) {
+                    return Some(key);
+                }
+                listed = true;
+            }
+        }
+        if listed {
+            return None;
+        }
+        self.watched_folders
+            .iter()
+            .filter(|f| f.matches(name, exe_path))
+            .max_by_key(|f| f.root().len())
+            .map(WatchedFolder::key)
+            .filter(|key| !self.is_disabled(key))
+    }
+
     /// The monitor the status view and tray report on: the first one that
     /// switches, else the first one configured at all.
     pub fn status_monitor(&self) -> Option<&str> {
@@ -437,9 +548,17 @@ impl WatchConfig {
     }
 }
 
+/// A running watched instance: the entry it counts under, and what it was
+/// matched by, so a config change can hand it to another entry.
+struct RunningProcess {
+    key: String,
+    name: String,
+    exe_path: String,
+}
+
 pub struct WatchState {
-    /// PID → WatchedProcess key of every currently-running watched instance.
-    running: Arc<Mutex<HashMap<u32, String>>>,
+    /// PID → every currently-running watched instance.
+    running: Arc<Mutex<HashMap<u32, RunningProcess>>>,
     pub config: Arc<Mutex<WatchConfig>>,
     process_counts: Arc<Mutex<HashMap<String, u32>>>,
     pub enabled: Arc<AtomicBool>,
@@ -451,11 +570,7 @@ impl WatchState {
     /// `enabled` is passed in rather than defaulted so the watcher never runs a
     /// single edge with the wrong value between construction and restore.
     pub fn new(config: WatchConfig, enabled: bool) -> Self {
-        let counts = config
-            .watched_processes
-            .iter()
-            .map(|p| (p.key(), 0u32))
-            .collect();
+        let counts = config.entry_keys().map(|k| (k, 0u32)).collect();
         Self {
             running: Arc::new(Mutex::new(HashMap::new())),
             config: Arc::new(Mutex::new(config)),
@@ -478,21 +593,26 @@ impl WatchState {
     /// set of running entries changed, so the Hz targets must be recomputed.
     /// Idempotent per PID.
     pub fn on_process_start(&self, name: &str, exe_path: &str, pid: u32) -> bool {
-        let config = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        let matched = config
-            .watched_processes
-            .iter()
-            .find(|p| p.matches(name, exe_path) && !config.is_disabled(&p.key()));
-        let Some(entry) = matched else { return false };
-        let key = entry.key();
-        drop(config);
+        let claimed = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(name, exe_path);
+        let Some(key) = claimed else { return false };
 
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if running.contains_key(&pid) {
             return false;
         }
-        let first_of_entry = !running.values().any(|k| *k == key);
-        running.insert(pid, key.clone());
+        let first_of_entry = !running.values().any(|r| r.key == key);
+        running.insert(
+            pid,
+            RunningProcess {
+                key: key.clone(),
+                name: name.to_string(),
+                exe_path: exe_path.to_string(),
+            },
+        );
         drop(running);
 
         let mut counts = self.process_counts.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,8 +624,8 @@ impl WatchState {
     /// Returns true when the last instance of a watched entry stops.
     pub fn on_process_stop(&self, pid: u32) -> bool {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = running.remove(&pid) {
-            let last_of_entry = !running.values().any(|k| *k == key);
+        if let Some(RunningProcess { key, .. }) = running.remove(&pid) {
+            let last_of_entry = !running.values().any(|r| r.key == key);
             drop(running);
             let mut counts = self.process_counts.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = counts.get_mut(&key) {
@@ -534,30 +654,51 @@ impl WatchState {
     /// Returns unique WatchedProcess keys of currently running entries.
     pub fn get_running(&self) -> Vec<String> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let unique: HashSet<String> = running.values().cloned().collect();
+        let unique: HashSet<String> = running.values().map(|r| r.key.clone()).collect();
         unique.into_iter().collect()
+    }
+
+    /// Entry key → names of its running processes, sorted and without
+    /// duplicates. For a folder these are the games it is switching for.
+    pub fn running_names(&self) -> HashMap<String, Vec<String>> {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+        for r in running.values() {
+            let names = by_key.entry(r.key.clone()).or_default();
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&r.name)) {
+                names.push(r.name.clone());
+            }
+        }
+        for names in by_key.values_mut() {
+            names.sort_by_key(|n| n.to_lowercase());
+        }
+        by_key
     }
 
     pub fn get_process_counts(&self) -> HashMap<String, u32> {
         self.process_counts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Atomically replaces config and prunes running entries no longer in the
-    /// new config or now disabled. Callers re-derive the target Hz via
-    /// `sync_hz` afterwards, so nothing needs to be returned here.
+    /// Atomically replaces config and re-claims every running instance under
+    /// it: one no entry claims any more (removed, or now disabled) is pruned,
+    /// and one another entry now claims moves there — a game running under its
+    /// folder gets its own entry's settings as soon as that entry is added.
+    /// Callers re-derive the target Hz via `sync_hz` afterwards, so nothing
+    /// needs to be returned here.
     pub fn update_config(&self, config: WatchConfig) {
-        let new_watched: HashSet<String> =
-            config.watched_processes.iter().map(|p| p.key()).collect();
-        let active: HashSet<String> = new_watched
-            .iter()
-            .filter(|k| !config.is_disabled(k))
-            .cloned()
-            .collect();
-        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
-
+        let new_watched: HashSet<String> = config.entry_keys().collect();
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        *cfg = config;
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        running.retain(|_pid, key| active.contains(key));
+        running.retain(|_pid, r| match cfg.claim(&r.name, &r.exe_path) {
+            Some(key) => {
+                r.key = key;
+                true
+            }
+            None => false,
+        });
         drop(running);
+        drop(cfg);
 
         // Counts are keyed by watched entry, so anything no longer watched is
         // dead weight — dropping it keeps the map from growing without bound.
@@ -566,8 +707,8 @@ impl WatchState {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh: HashMap<String, u32> =
             new_watched.iter().map(|k| (k.clone(), 0u32)).collect();
-        for key in running.values() {
-            if let Some(c) = fresh.get_mut(key) {
+        for r in running.values() {
+            if let Some(c) = fresh.get_mut(&r.key) {
                 *c += 1;
             }
         }
@@ -918,6 +1059,145 @@ mod tests {
         let s = WatchState::new(c, true);
         s.on_process_start("game.exe", r"C:\Games\game.exe", 1);
         assert_eq!(s.get_running(), vec!["game.exe".to_string()]);
+    }
+
+    fn folder(path: &str, excluded: &[&str]) -> WatchedFolder {
+        WatchedFolder {
+            path: path.into(),
+            excluded: excluded.iter().map(|e| (*e).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn folders_enclose_only_paths_below_them() {
+        let f = folder(r"C:\Games\", &[]);
+        assert!(f.matches("a.exe", r"c:\games\A\a.exe"));
+        assert!(f.matches("a.exe", "C:/Games/a.exe"));
+        // A sibling folder sharing the prefix is not inside.
+        assert!(!f.matches("a.exe", r"C:\GamesOld\a.exe"));
+        assert!(!f.matches("a.exe", r"C:\Games"));
+        assert!(!f.matches("a.exe", r"C:\Games\"));
+        // Unknown path (protected process) never matches a folder.
+        assert!(!f.matches("a.exe", ""));
+        // A non-ASCII path must not trip up the byte-length split.
+        assert!(!folder(r"C:\Spiele", &[]).matches("a.exe", r"C:\Spielé\a.exe"));
+        assert!(folder(r"C:\Spielé", &[]).matches("a.exe", r"C:\SPIELÉ\a.exe"));
+        assert!(!folder("", &[]).matches("a.exe", r"C:\a.exe"));
+        assert!(folder("/home/u/Games", &[]).matches("game", "/home/u/Games/x/game"));
+        // A filesystem root encloses everything on it, but not itself.
+        assert!(folder("/", &[]).matches("game", "/home/u/game"));
+        assert!(!folder("/", &[]).matches("game", "/"));
+        assert!(folder(r"C:\", &[]).matches("a.exe", r"C:\a.exe"));
+        assert!(!folder(r"C:\", &[]).matches("a.exe", r"D:\a.exe"));
+    }
+
+    #[test]
+    fn folder_exclusions_match_the_file_name() {
+        let f = folder(r"C:\Games", &["Launcher.exe", "crashpad"]);
+        assert!(!f.matches("launcher.exe", r"C:\Games\X\launcher.exe"));
+        // The process name counts too (Linux `comm` can differ from the file).
+        assert!(!f.matches("crashpad", r"C:\Games\Y\crashpad_handler"));
+        assert!(!f.matches("other", r"C:\Games\crashpad"));
+        assert!(f.matches("game.exe", r"C:\Games\X\game.exe"));
+    }
+
+    #[test]
+    fn process_entries_beat_folders() {
+        let mut c = cfg(&["game.exe"]);
+        c.watched_folders = vec![folder(r"C:\Games", &[])];
+        let fkey = c.watched_folders[0].key();
+        assert_eq!(fkey, r"folder:c:\games");
+
+        assert_eq!(c.claim("game.exe", r"C:\Games\G\game.exe").as_deref(), Some("game.exe"));
+        assert_eq!(c.claim("other.exe", r"C:\Games\O\other.exe"), Some(fkey.clone()));
+        assert_eq!(c.claim("other.exe", r"C:\Elsewhere\other.exe"), None);
+
+        // A paused process entry keeps its game out of the folder.
+        c.disabled_processes = vec!["game.exe".into()];
+        assert_eq!(c.claim("game.exe", r"C:\Games\G\game.exe"), None);
+
+        // A paused folder claims nothing.
+        c.disabled_processes = vec![fkey];
+        assert_eq!(c.claim("other.exe", r"C:\Games\O\other.exe"), None);
+    }
+
+    #[test]
+    fn a_config_change_moves_running_games_to_the_entry_now_claiming_them() {
+        let mut c = cfg(&[]);
+        c.watched_folders = vec![folder(r"C:\Games", &[])];
+        let fkey = c.watched_folders[0].key();
+        let s = WatchState::new(c.clone(), true);
+        assert!(s.on_process_start("a.exe", r"C:\Games\A\a.exe", 1));
+        assert_eq!(s.get_running(), vec![fkey.clone()]);
+
+        // Adding its own entry hands the running game over at once.
+        c.watched_processes = vec![WatchedProcess::Name("a.exe".into())];
+        s.update_config(c.clone());
+        assert_eq!(s.get_running(), vec!["a.exe".to_string()]);
+        assert_eq!(s.get_process_counts()[&fkey], 0);
+        assert_eq!(s.get_process_counts()["a.exe"], 1);
+
+        // Removing that entry again gives it back to the folder.
+        c.watched_processes.clear();
+        s.update_config(c.clone());
+        assert_eq!(s.get_running(), vec![fkey]);
+
+        // Excluding it from the folder retires it.
+        c.watched_folders[0].excluded = vec!["a.exe".into()];
+        s.update_config(c);
+        assert!(!s.is_any_running());
+    }
+
+    #[test]
+    fn the_deepest_folder_wins() {
+        let mut c = cfg(&[]);
+        c.watched_folders = vec![folder(r"C:\Games", &[]), folder(r"C:\Games\Steam", &[])];
+        assert_eq!(c.claim("a.exe", r"C:\Games\Steam\A\a.exe").as_deref(), Some(r"folder:c:\games\steam"));
+        assert_eq!(c.claim("b.exe", r"C:\Games\B\b.exe").as_deref(), Some(r"folder:c:\games"));
+        // Excluded from the inner folder, but the outer one still takes it.
+        c.watched_folders[1].excluded = vec!["a.exe".into()];
+        assert_eq!(c.claim("a.exe", r"C:\Games\Steam\A\a.exe").as_deref(), Some(r"folder:c:\games"));
+    }
+
+    #[test]
+    fn folder_games_run_under_the_folder_key_and_use_its_overrides() {
+        let mut c = cfg(&[]);
+        c.watched_folders = vec![folder(r"C:\Games", &["launcher.exe"])];
+        c.monitors.insert("M1".into(), profile(true, 144, 60));
+        let key = c.watched_folders[0].key();
+        c.process_overrides
+            .insert(key.clone(), HashMap::from([("M1".into(), HzOverride::Hz(120))]));
+        let s = WatchState::new(c.clone(), true);
+        assert_eq!(s.get_process_counts()[&key], 0);
+
+        assert!(!s.on_process_start("launcher.exe", r"C:\Games\X\launcher.exe", 1));
+        assert!(s.on_process_start("a.exe", r"C:\Games\A\a.exe", 2));
+        // A second game from the same folder is the same entry.
+        assert!(!s.on_process_start("b.exe", r"C:\Games\B\b.exe", 3));
+        assert_eq!(s.get_running(), vec![key.clone()]);
+        assert_eq!(s.get_process_counts()[&key], 2);
+        // A second instance of a name is listed once.
+        assert!(!s.on_process_start("a.exe", r"C:\Games\A\a.exe", 4));
+        assert_eq!(
+            s.running_names()[&key],
+            vec!["a.exe".to_string(), "b.exe".to_string()]
+        );
+        assert_eq!(c.hz_targets(&s.get_running()), vec![("M1".into(), 120)]);
+
+        // Removing the folder retires its games.
+        s.update_config(cfg(&[]));
+        assert!(!s.is_any_running());
+    }
+
+    #[test]
+    fn configs_without_folders_still_parse() {
+        let c = WatchConfig::parse(r#"{"watched_processes":[]}"#).unwrap();
+        assert!(c.watched_folders.is_empty());
+        let c = WatchConfig::parse(
+            r#"{"watched_processes":[],"watched_folders":[{"path":"C:\\G"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.watched_folders, vec![folder(r"C:\G", &[])]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod display;
+mod folder_scan;
 mod identify;
 #[cfg(target_os = "linux")]
 mod linux_theme;
@@ -454,6 +455,13 @@ fn windows_prefers_dark() -> bool {
     res.is_ok() && value == 0
 }
 
+/// Entry key → names of the running processes it counts, for showing which
+/// games a folder entry is switching for.
+#[tauri::command]
+fn get_running_names(state: tauri::State<'_, AppState>) -> HashMap<String, Vec<String>> {
+    state.watch_state.running_names()
+}
+
 #[tauri::command]
 fn get_running_watched(state: tauri::State<'_, AppState>) -> Vec<String> {
     state.watch_state.get_running()
@@ -556,16 +564,24 @@ fn save_settings(
 
 
 #[tauri::command]
-async fn get_process_icon(process_name: String, exe_path: Option<String>) -> Option<String> {
+async fn get_process_icon(
+    app: tauri::AppHandle,
+    process_name: String,
+    exe_path: Option<String>,
+) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
             // Prefer the provided path (the entry may name a specific install,
             // and the process needn't be running under that name right now),
-            // but only if it belongs to a real running process — the path
-            // comes from the renderer and is otherwise unvalidated.
+            // but only if it belongs to a real running process or to a saved
+            // watch-list entry — the path comes from the renderer and is
+            // otherwise unvalidated.
             let path = exe_path
-                .filter(|p| !p.is_empty() && is_known_process_path(p))
+                .filter(|p| {
+                    !p.is_empty()
+                        && (is_watched_exe_path(&app, p) || is_known_process_path(p))
+                })
                 .or_else(|| find_exe_path(&process_name))?;
             process_icon::extract_icon_base64(&path)
         }
@@ -574,16 +590,41 @@ async fn get_process_icon(process_name: String, exe_path: Option<String>) -> Opt
             // No validation of `exe_path` needed here (unlike Windows): the
             // lookup never opens it, it only compares its basename against
             // desktop entries, and the icon file itself comes from those.
+            let _ = app;
             process_icon::lookup_icon_base64(&process_name, exe_path.as_deref())
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = (process_name, exe_path);
+            let _ = (app, process_name, exe_path);
             None
         }
     })
     .await
     .unwrap_or(None)
+}
+
+/// True if `path` is the executable of a path-pinned entry in the saved watch
+/// list and exists on disk. Lets icons load for watched games that aren't
+/// running, without letting the renderer point the icon loader at arbitrary
+/// files: the user put this exact path on the list themselves.
+#[cfg(windows)]
+fn is_watched_exe_path(app: &tauri::AppHandle, path: &str) -> bool {
+    use process_watcher::WatchedProcess;
+    if !path.to_lowercase().ends_with(".exe") {
+        return false;
+    }
+    let listed = app
+        .state::<AppState>()
+        .watch_state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .watched_processes
+        .iter()
+        .any(|wp| {
+            matches!(wp, WatchedProcess::WithPath { path: p, .. } if p.eq_ignore_ascii_case(path))
+        });
+    listed && std::path::Path::new(path).is_file()
 }
 
 /// Snapshot of running processes: (name, executable path). The path is `None`
@@ -840,6 +881,15 @@ fn check_exe_exists(path: String) -> bool {
     std::path::Path::new(&path).is_file()
 }
 
+/// The executables inside a folder picked for the watch list, for choosing
+/// which of them count as games.
+#[tauri::command]
+async fn list_folder_executables(path: String) -> Result<folder_scan::FolderExecutables, String> {
+    tauri::async_runtime::spawn_blocking(move || folder_scan::list(std::path::Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn show_update_notification(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
     app.notification()
@@ -1020,6 +1070,7 @@ pub fn run() {
             load_config,
             save_config,
             get_running_watched,
+            get_running_names,
             get_all_running_processes,
             get_running_processes_with_paths,
             get_process_icon,
@@ -1031,6 +1082,7 @@ pub fn run() {
             open_log_file,
             show_update_notification,
             check_exe_exists,
+            list_folder_executables,
             get_hz_log,
             get_fast_detection_available,
         ])

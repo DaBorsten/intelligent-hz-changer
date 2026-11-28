@@ -11,6 +11,18 @@ export function wpKey(wp: WatchedProcess): string {
     : `${wp.name.toLowerCase()}|${wp.path.toLowerCase()}`;
 }
 
+/** Mirrors `WatchedFolder`: every executable below `path` counts as watched,
+ * except those whose file name is in `excluded`. */
+export interface WatchedFolder {
+  path: string;
+  excluded: string[];
+}
+
+/** Mirrors `WatchedFolder::key` on the Rust side. */
+export function folderKey(f: WatchedFolder): string {
+  return `folder:${f.path.toLowerCase()}`;
+}
+
 export interface MonitorInfo {
   device_name: string;
   friendly_name: string;
@@ -42,6 +54,8 @@ export type HzOverride = "keep" | { hz: number };
 
 export interface WatchConfig {
   watched_processes: WatchedProcess[];
+  /** Folders whose executables all count as watched. */
+  watched_folders: WatchedFolder[];
   /** Device name → profile. */
   monitors: Record<string, MonitorProfile>;
   /** `wpKey`s of entries that stay listed but never trigger a switch. */
