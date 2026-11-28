@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
-  type KeyboardEvent,
   type PointerEvent,
   useCallback,
   useEffect,
@@ -17,9 +16,10 @@ import type {
   HzOverride,
   MonitorInfoExtended,
   WatchConfig,
+  WatchedFolder,
   WatchedProcess,
 } from "../types";
-import { wpKey, wpName } from "../types";
+import { folderKey, wpKey, wpName } from "../types";
 import { CustomSelect } from "./CustomSelect";
 import { Switch } from "./Switch";
 
@@ -29,6 +29,21 @@ interface Props {
   onChange: (patch: Partial<WatchConfig>) => void;
   onSave: () => void;
   saving: boolean;
+}
+
+/** Mirrors `folder_scan::FolderExecutable`. */
+interface FolderExe {
+  name: string;
+  paths: string[];
+  count: number;
+}
+
+interface FolderScan {
+  path: string;
+  loading: boolean;
+  items: FolderExe[];
+  truncated: boolean;
+  failed: boolean;
 }
 
 interface RunningProcess {
@@ -42,6 +57,14 @@ const ICON_CACHE_MAX = 100;
 
 function filenameFromPath(path: string): string {
   return path.replace(/\\/g, "/").split("/").pop() ?? "";
+}
+
+/** A folder path as stored: trimmed, without trailing separators (a drive
+ * root keeps its own, `C:\`). */
+function normalizeFolder(path: string): string {
+  const trimmed = path.trim();
+  const stripped = trimmed.replace(/[\\/]+$/, "");
+  return /^[a-zA-Z]:$/.test(stripped) ? `${stripped}\\` : stripped || trimmed;
 }
 
 function loadIconCache(): Record<string, string | null> {
@@ -123,13 +146,17 @@ function FolderIcon({ size }: { size: number }) {
 
 export function ProcessList({ config, onChange }: Props) {
   const processes = config.watched_processes;
+  const folders = config.watched_folders;
   const disabled = config.disabled_processes;
   const overrides = config.process_overrides;
   const { t } = useTranslation();
   const pickerBackdropPointerStartedOutside = useRef(false);
   const editBackdropPointerStartedOutside = useRef(false);
-  const [input, setInput] = useState("");
   const [runningKeys, setRunningKeys] = useState<string[]>([]);
+  // Entry key → names of its running processes.
+  const [runningNames, setRunningNames] = useState<Record<string, string[]>>(
+    {},
+  );
   const [processCounts, setProcessCounts] = useState<Record<string, number>>(
     {},
   );
@@ -148,7 +175,6 @@ export function ProcessList({ config, onChange }: Props) {
   const [pickerIcons, setPickerIcons] = useState<
     Record<string, string | null | undefined>
   >({});
-  const [addError, setAddError] = useState("");
 
   const [editDialog, setEditDialog] = useState<WatchedProcess | null>(null);
   const [editName, setEditName] = useState("");
@@ -157,6 +183,16 @@ export function ProcessList({ config, onChange }: Props) {
   const [editOverrides, setEditOverrides] = useState<
     Record<string, HzOverride>
   >({});
+  const [folderError, setFolderError] = useState("");
+  const [editFolder, setEditFolder] = useState<WatchedFolder | null>(null);
+  const [editFolderPath, setEditFolderPath] = useState("");
+  const [editFolderError, setEditFolderError] = useState("");
+  const [editExcluded, setEditExcluded] = useState<string[]>([]);
+  const [folderIsNew, setFolderIsNew] = useState(false);
+  const [folderScan, setFolderScan] = useState<FolderScan | null>(null);
+  const [exeSearch, setExeSearch] = useState("");
+  // The path the newest scan was started for; older answers are dropped.
+  const scanTarget = useRef("");
   // Loaded when the edit dialog first opens; enumerating is too slow for every row.
   const [monitors, setMonitors] = useState<MonitorInfoExtended[] | null>(null);
   const [supportedHz, setSupportedHz] = useState<Record<string, number[]>>({});
@@ -175,8 +211,11 @@ export function ProcessList({ config, onChange }: Props) {
 
   useEffect(() => {
     const refresh = () => {
-      invoke<string[]>("get_running_watched")
-        .then(updateRunningKeys)
+      invoke<Record<string, string[]>>("get_running_names")
+        .then((byKey) => {
+          setRunningNames(byKey);
+          updateRunningKeys(Object.keys(byKey));
+        })
         .catch(() => undefined);
       invoke<Record<string, number>>("get_process_counts")
         .then(setProcessCounts)
@@ -257,43 +296,22 @@ export function ProcessList({ config, onChange }: Props) {
     onPick(selected, filenameFromPath(selected));
   }
 
-  async function add() {
-    const raw = input.trim();
-    if (!raw) return;
-    setAddError("");
-    // ponytail: path if contains separator, else just name
-    const isPath = raw.includes("/") || (isWindows && raw.includes("\\"));
-    let normalized = raw;
-    // Only Windows names an executable by its extension.
-    if (isWindows && !normalized.toLowerCase().endsWith(".exe")) {
-      normalized += ".exe";
-    }
-    const name = isPath
-      ? (normalized.replace(/\\/g, "/").split("/").pop() ?? normalized)
-      : normalized;
-    const entry: WatchedProcess = isPath ? { name, path: normalized } : name;
-    if (isPath) {
-      const exists = await invoke<boolean>("check_exe_exists", {
-        path: normalized,
-      });
-      if (!exists) {
-        setAddError(t(platformKey("processes.notFound")));
-        return;
-      }
-    }
-    const key = wpKey(entry);
-    if (processes.some((p) => wpKey(p) === key)) return;
-    onChange({ watched_processes: [...processes, entry] });
-    setInput("");
+  async function addViaBrowse() {
+    await browseExe((path, name) => {
+      const entry: WatchedProcess = { name, path };
+      const key = wpKey(entry);
+      if (processes.some((p) => wpKey(p) === key)) return;
+      onChange({ watched_processes: [...processes, entry] });
+    });
   }
 
-  function remove(wp: WatchedProcess) {
-    const key = wpKey(wp);
+  /** Removes the entry with `key` after its row has animated out. */
+  function removeEntry(key: string, patch: Partial<WatchConfig>) {
     setRemovingProcesses((prev) => new Set(prev).add(key));
     setTimeout(() => {
       const { [key]: _removed, ...rest } = overrides;
       onChange({
-        watched_processes: processes.filter((p) => wpKey(p) !== key),
+        ...patch,
         disabled_processes: disabled.filter((d) => d !== key),
         process_overrides: rest,
       });
@@ -305,10 +323,67 @@ export function ProcessList({ config, onChange }: Props) {
     }, 220);
   }
 
-  function setEnabled(wp: WatchedProcess, enabled: boolean) {
+  function remove(wp: WatchedProcess) {
     const key = wpKey(wp);
+    removeEntry(key, {
+      watched_processes: processes.filter((p) => wpKey(p) !== key),
+    });
+  }
+
+  function removeFolder(f: WatchedFolder) {
+    const key = folderKey(f);
+    removeEntry(key, {
+      watched_folders: folders.filter((x) => folderKey(x) !== key),
+    });
+  }
+
+  async function browseFolder(): Promise<string | null> {
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      title: t("processes.browseFolderTitle"),
+    });
+    return typeof selected === "string" ? normalizeFolder(selected) : null;
+  }
+
+  async function addFolder() {
+    setFolderError("");
+    const path = await browseFolder();
+    if (!path) return;
+    const entry: WatchedFolder = { path, excluded: [] };
+    const existing = folders.find((f) => folderKey(f) === folderKey(entry));
+    // Picking a folder that is already watched opens it instead.
+    openFolderDialog(existing ?? entry, !existing);
+  }
+
+  function scanFolder(path: string) {
+    scanTarget.current = path;
+    setFolderScan({
+      path,
+      loading: true,
+      items: [],
+      truncated: false,
+      failed: false,
+    });
+    invoke<{ items: FolderExe[]; truncated: boolean }>(
+      "list_folder_executables",
+      { path },
+    )
+      .then((r) => ({ ...r, failed: false }))
+      .catch(() => ({ items: [], truncated: false, failed: true }))
+      .then((r) => {
+        if (scanTarget.current !== path) return;
+        setFolderScan({ path, loading: false, ...r });
+      });
+  }
+
+  function setEnabledKey(key: string, enabled: boolean) {
     const rest = disabled.filter((d) => d !== key);
     onChange({ disabled_processes: enabled ? rest : [...rest, key] });
+  }
+
+  function setEnabled(wp: WatchedProcess, enabled: boolean) {
+    setEnabledKey(wpKey(wp), enabled);
   }
 
   function loadMonitors() {
@@ -377,6 +452,21 @@ export function ProcessList({ config, onChange }: Props) {
     // The key follows name and path, so the pause state and per-monitor
     // settings move to the new key.
     const updatedKey = wpKey(updated);
+    onChange({
+      watched_processes: processes.map((p) =>
+        wpKey(p) === originalKey ? updated : p,
+      ),
+      ...movedEntryPatch(originalKey, updatedKey),
+    });
+    setEditDialog(null);
+  }
+
+  /** Pause state and the edited per-monitor settings for an entry whose key
+   * goes from `originalKey` to `updatedKey`. */
+  function movedEntryPatch(
+    originalKey: string,
+    updatedKey: string,
+  ): Partial<WatchConfig> {
     const { [originalKey]: _old, ...otherOverrides } = overrides;
     const nextOverrides =
       Object.keys(editOverrides).length > 0
@@ -395,21 +485,61 @@ export function ProcessList({ config, onChange }: Props) {
         default_hz: mon?.current_hz || 60,
       };
     }
-    onChange({
-      watched_processes: processes.map((p) =>
-        wpKey(p) === originalKey ? updated : p,
-      ),
+    return {
       disabled_processes: disabled.map((d) =>
         d === originalKey ? updatedKey : d,
       ),
       process_overrides: nextOverrides,
       monitors: nextMonitors,
-    });
-    setEditDialog(null);
+    };
   }
 
-  function handleKey(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter") void add();
+  function openFolderDialog(f: WatchedFolder, isNew = false) {
+    setEditFolder(f);
+    setFolderIsNew(isNew);
+    setExeSearch("");
+    scanFolder(f.path);
+    setEditFolderPath(f.path);
+    setEditFolderError("");
+    setEditExcluded(f.excluded);
+    setEditOverrides(overrides[folderKey(f)] ?? {});
+    loadMonitors();
+  }
+
+  function closeFolderDialog() {
+    setEditFolder(null);
+  }
+
+  /** Switches the executables named in `names` on (watched) or off. */
+  function setExesEnabled(names: string[], enabled: boolean) {
+    const lower = new Set(names.map((n) => n.toLowerCase()));
+    setEditExcluded((prev) => {
+      const rest = prev.filter((e) => !lower.has(e.toLowerCase()));
+      return enabled ? rest : [...rest, ...names];
+    });
+  }
+
+  function commitFolderDialog() {
+    if (!editFolder) return;
+    const path = normalizeFolder(editFolderPath);
+    if (!path) return;
+    const updated: WatchedFolder = { path, excluded: editExcluded };
+    const originalKey = folderKey(editFolder);
+    const updatedKey = folderKey(updated);
+    if (
+      (folderIsNew || updatedKey !== originalKey) &&
+      folders.some((f) => folderKey(f) === updatedKey)
+    ) {
+      setEditFolderError(t("processes.folderExists"));
+      return;
+    }
+    onChange({
+      watched_folders: folderIsNew
+        ? [...folders, updated]
+        : folders.map((f) => (folderKey(f) === originalKey ? updated : f)),
+      ...movedEntryPatch(originalKey, updatedKey),
+    });
+    setEditFolder(null);
   }
 
   function handleBackdropPointerDown(
@@ -429,8 +559,7 @@ export function ProcessList({ config, onChange }: Props) {
     if (shouldClose) onClose();
   }
 
-  function formatLastSeen(wp: WatchedProcess): string {
-    const key = wpKey(wp);
+  function formatLastSeen(key: string): string {
     const count = processCounts[key] ?? 0;
     const ts = lastSeen[key];
     const countStr = count > 0 ? t("processes.timesRun_one", { count }) : "";
@@ -475,72 +604,279 @@ export function ProcessList({ config, onChange }: Props) {
   // basename (shell scripts, Proton-wrapped games), so the name stays editable.
   const nameLocked = isWindows && looksLikeExecutablePath(editPath);
 
+  /** The folder dialog's executables, each with its own switch. Off means
+   * excluded; exclusions match by file name, so same-named files in several
+   * subfolders switch together. */
+  function renderFolderExes() {
+    const excludedLower = new Set(editExcluded.map((e) => e.toLowerCase()));
+    const found = folderScan?.items ?? [];
+    const foundLower = new Set(found.map((i) => i.name.toLowerCase()));
+    // Exclusions typed in by hand, or for files no longer in the folder.
+    const extra: FolderExe[] = editExcluded
+      .filter((e) => !foundLower.has(e.toLowerCase()))
+      .map((name) => ({ name, paths: [], count: 0 }));
+    const activeLower = new Set(
+      (editFolder ? (runningNames[folderKey(editFolder)] ?? []) : []).map((n) =>
+        n.toLowerCase(),
+      ),
+    );
+    const isActive = (i: FolderExe) => activeLower.has(i.name.toLowerCase());
+    // Running ones first; the sort is stable, so the rest keep their order.
+    const all = [...found, ...extra].sort(
+      (a, b) => Number(isActive(b)) - Number(isActive(a)),
+    );
+    const query = exeSearch.trim().toLowerCase();
+    const rows = query
+      ? all.filter(
+          (i) =>
+            i.name.toLowerCase().includes(query) ||
+            i.paths.some((p) => p.toLowerCase().includes(query)),
+        )
+      : all;
+    const enabledCount = all.filter(
+      (i) => !excludedLower.has(i.name.toLowerCase()),
+    ).length;
+    const rowNames = rows.map((r) => r.name);
+
+    return (
+      <div className="space-y-2">
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-fg-2">
+              {t("processes.folderExesTitle")}
+            </div>
+            <div className="text-xs text-muted">
+              {t("processes.folderExesHint")}
+            </div>
+          </div>
+          {all.length > 0 && (
+            <span className="text-[11px] text-muted tabular-nums shrink-0">
+              {t("processes.folderExesCount", {
+                on: enabledCount,
+                total: all.length,
+              })}
+            </span>
+          )}
+        </div>
+
+        {all.length > 6 && (
+          <input
+            type="text"
+            value={exeSearch}
+            onChange={(e) => setExeSearch(e.target.value)}
+            placeholder={t("processes.folderExesSearch")}
+            className="w-full px-3 py-1.5 text-xs rounded-lg bg-surface border border-line-strong text-fg placeholder-faint outline-none focus:border-accent-line transition-all"
+          />
+        )}
+
+        {rows.length > 0 && (
+          <div className="flex gap-2">
+            <button
+              onClick={() => setExesEnabled(rowNames, true)}
+              className="flex-1 py-1 rounded-lg border border-line-strong bg-surface text-[11.5px] text-fg-2 hover:bg-chip transition-colors btn-press"
+            >
+              {t(query ? "processes.enableShown" : "processes.enableAll")}
+            </button>
+            <button
+              onClick={() => setExesEnabled(rowNames, false)}
+              className="flex-1 py-1 rounded-lg border border-line-strong bg-surface text-[11.5px] text-fg-2 hover:bg-chip transition-colors btn-press"
+            >
+              {t(query ? "processes.disableShown" : "processes.disableAll")}
+            </button>
+          </div>
+        )}
+
+        <div className="rounded-lg border border-line-subtle bg-surface max-h-64 overflow-y-auto">
+          {folderScan?.loading ? (
+            <p className="text-xs text-muted text-center py-5">
+              {t("processes.folderScanning")}
+            </p>
+          ) : folderScan?.failed ? (
+            <p className="text-xs text-accent-text text-center py-5">
+              {t("processes.folderScanFailed")}
+            </p>
+          ) : rows.length === 0 ? (
+            <p className="text-xs text-muted italic text-center py-5">
+              {t(
+                all.length === 0
+                  ? platformKey("processes.folderNoExes")
+                  : "processes.noRunning",
+              )}
+            </p>
+          ) : (
+            rows.map((item) => {
+              const on = !excludedLower.has(item.name.toLowerCase());
+              const more = item.count - 1;
+              return (
+                <div
+                  key={item.name.toLowerCase()}
+                  className="flex items-center gap-3 px-3 py-2 border-t border-line-subtle first:border-t-0"
+                >
+                  <div
+                    className={`flex-1 min-w-0 ${on ? "" : "opacity-50"}`}
+                    style={{ transition: "opacity 150ms" }}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-mono font-medium text-fg truncate">
+                        {item.name}
+                      </span>
+                      {isActive(item) && (
+                        <span className="text-[10px] font-semibold bg-accent-soft border border-accent-line text-accent-text px-1.5 rounded-full shrink-0">
+                          {t("processes.active")}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="text-[10.5px] font-mono text-faint truncate"
+                      title={item.paths.join("\n")}
+                    >
+                      {item.paths[0] ?? t("processes.folderExeMissing")}
+                      {more > 0 &&
+                        ` ${t("processes.folderExeMore", { count: more })}`}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={on}
+                    onChange={(v) => setExesEnabled([item.name], v)}
+                    title={t(
+                      on ? "processes.excludeTitle" : "processes.includeTitle",
+                    )}
+                  />
+                </div>
+              );
+            })
+          )}
+        </div>
+        {folderScan?.truncated && (
+          <p className="text-[11px] text-muted">
+            {t("processes.folderScanTruncated")}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  /** The per-monitor Hz selects both edit dialogs share; they edit
+   * `editOverrides`. */
+  function renderMonitorOverrides(hint: string) {
+    return (
+      <div className="space-y-2 pt-1">
+        <div>
+          <div className="text-xs font-semibold text-fg-2">
+            {t("processes.monitorsTitle")}
+          </div>
+          <div className="text-xs text-muted">{hint}</div>
+        </div>
+        {monitors === null ? (
+          <p className="text-xs text-muted italic">
+            {t("processes.monitorsLoading")}
+          </p>
+        ) : (
+          (() => {
+            const nums = buildDisplayNums(monitors);
+            return [...monitors]
+              .sort(
+                (a, b) =>
+                  (nums.get(a.device_name) ?? 0) -
+                  (nums.get(b.device_name) ?? 0),
+              )
+              .map((mon) => {
+                const dev = mon.device_name;
+                const profile = config.monitors[dev];
+                const value = overrideToValue(editOverrides[dev]);
+                const rates = supportedHz[dev]?.length
+                  ? supportedHz[dev]
+                  : [mon.max_hz];
+                const options = [
+                  {
+                    value: GLOBAL,
+                    label: profile?.enabled
+                      ? t("processes.hzGlobal", { hz: profile.game_hz })
+                      : t("processes.hzGlobalOff"),
+                  },
+                  { value: KEEP, label: t("processes.hzKeep") },
+                  ...[...rates]
+                    .sort((a, b) => b - a)
+                    .map((hz) => ({
+                      value: String(hz),
+                      label: `${hz} Hz`,
+                    })),
+                ];
+                return (
+                  <div
+                    key={dev}
+                    className="flex items-center gap-3 rounded-lg border border-line-subtle bg-surface px-3 py-2"
+                  >
+                    <div
+                      className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
+                        value !== KEEP && (value !== GLOBAL || profile?.enabled)
+                          ? "bg-accent text-white"
+                          : "bg-chip border border-line-strong text-muted"
+                      }`}
+                    >
+                      {nums.get(dev)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-fg truncate">
+                        {mon.friendly_name}
+                      </div>
+                      <div className="text-[11px] text-muted truncate">
+                        {getMonitorLabel(mon, monitors, t)} ·{" "}
+                        {t("monitor.upTo", { hz: mon.max_hz })}
+                      </div>
+                    </div>
+                    <CustomSelect
+                      value={value}
+                      options={options}
+                      onChange={(v) => setEditOverride(dev, v)}
+                    />
+                  </div>
+                );
+              });
+          })()
+        )}
+      </div>
+    );
+  }
+
   return (
     <>
       <div className="space-y-4">
-        {/* Add process card */}
-        <div className="card p-4 flex flex-col gap-3 anim-fade-up stagger-1 relative z-10">
-          <div className="flex items-center justify-between flex-wrap gap-3">
-            <div className="flex items-baseline gap-2">
-              <h2 className="font-semibold">{t("processes.addTitle")}</h2>
-              <span className="text-xs text-muted">
-                {t(platformKey("processes.addHint"))}
+        {/* Process list */}
+        <div className="card overflow-hidden anim-fade-up stagger-1">
+          <div className="flex items-center justify-between flex-wrap gap-3 px-4 pt-3.5 pb-2.5">
+            <div className="flex items-center gap-2">
+              <h2 className="font-semibold">{t("processes.watchedHeader")}</h2>
+              <span className="font-mono text-[11px] text-fg-3 bg-chip border border-line-strong rounded-full px-1.75">
+                {processes.length}
               </span>
             </div>
-            <button onClick={openPicker} className="btn hl btn-press shrink-0">
-              {t("processes.pickRunning")}
-            </button>
-          </div>
-
-          {addError && <p className="text-xs text-accent-text">{addError}</p>}
-          <div className="flex flex-wrap gap-2">
-            <label className="field hl flex-[1_1_320px]">
-              <FolderIcon size={15} />
-              <input
-                type="text"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKey}
-                placeholder={t(platformKey("processes.inputPlaceholder"))}
-                className="flex-1 min-w-0 bg-transparent outline-none font-mono text-[12.5px] text-fg placeholder-faint"
-              />
-            </label>
-            <button
-              onClick={() => void browseExe((path) => setInput(path))}
-              title={t(platformKey("processes.browseExeTitle"))}
-              className="btn hl btn-press h-9 px-3.5 gap-2"
-            >
-              <FolderIcon size={14} />
-              {t("processes.browse")}
-            </button>
-            <button
-              onClick={() => void add()}
-              disabled={!input.trim()}
-              className="btn-accent btn-press h-9 px-3.5 gap-1.5"
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                strokeLinecap="round"
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={openPicker}
+                className="btn hl btn-press h-8 px-3 shrink-0"
               >
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-              {t("processes.add")}
-            </button>
-          </div>
-        </div>
-
-        {/* Process list */}
-        <div className="card overflow-hidden anim-fade-up stagger-2">
-          <div className="flex items-center gap-2 px-4 pt-3.5 pb-2.5">
-            <h2 className="font-semibold">{t("processes.watchedHeader")}</h2>
-            <span className="font-mono text-[11px] text-fg-3 bg-chip border border-line-strong rounded-full px-1.75">
-              {processes.length}
-            </span>
+                {t("processes.pickRunning")}
+              </button>
+              <button
+                onClick={() => void addViaBrowse()}
+                title={t(platformKey("processes.browseExeTitle"))}
+                className="btn-accent btn-press h-8 px-3 gap-1.5 shrink-0"
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                {t("processes.addTitle")}
+              </button>
+            </div>
           </div>
           {processes.length === 0 ? (
             <p className="text-muted italic px-4 py-3 border-t border-line-subtle">
@@ -559,7 +895,7 @@ export function ProcessList({ config, onChange }: Props) {
                 overrides[key],
                 t("processes.customHz"),
               );
-              const lastSeenText = formatLastSeen(wp);
+              const lastSeenText = formatLastSeen(key);
 
               return (
                 <div
@@ -663,6 +999,165 @@ export function ProcessList({ config, onChange }: Props) {
 
                   <button
                     onClick={() => remove(wp)}
+                    className="btn-icon btn-press"
+                    title={t("processes.removeTitle")}
+                    aria-label={t("processes.removeTitle")}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                    >
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Folder list */}
+        <div className="card overflow-hidden anim-fade-up stagger-2">
+          <div className="flex items-center justify-between flex-wrap gap-3 px-4 pt-3.5 pb-2.5">
+            <div className="flex items-center gap-2">
+              <h2 className="font-semibold">{t("processes.foldersHeader")}</h2>
+              <span className="font-mono text-[11px] text-fg-3 bg-chip border border-line-strong rounded-full px-1.75">
+                {folders.length}
+              </span>
+            </div>
+            <button
+              onClick={() => void addFolder()}
+              className="btn hl btn-press h-8 px-3 gap-2 shrink-0"
+            >
+              <FolderIcon size={14} />
+              {t("processes.addFolder")}
+            </button>
+          </div>
+          {folderError && (
+            <p className="text-xs text-accent-text px-4 pb-2">{folderError}</p>
+          )}
+          {folders.length === 0 ? (
+            <p className="text-muted italic px-4 py-3 border-t border-line-subtle">
+              {t("processes.noFolders")}
+            </p>
+          ) : (
+            folders.map((f, idx) => {
+              const key = folderKey(f);
+              const isRunning = runningKeys.includes(key);
+              const isEnabled = !disabled.includes(key);
+              const badge = overrideBadge(
+                overrides[key],
+                t("processes.customHz"),
+              );
+              const lastSeenText = formatLastSeen(key);
+              const scope =
+                f.excluded.length > 0
+                  ? t("processes.excludedCount", { count: f.excluded.length })
+                  : t("processes.allInFolder");
+
+              return (
+                <div
+                  key={key}
+                  className={`flex items-center gap-3.5 px-4 py-3 border-t border-line-subtle process-row ${
+                    removingProcesses.has(key) ? "process-row-removing" : ""
+                  }`}
+                  style={{ animationDelay: `${Math.min(idx, 7) * 35}ms` }}
+                >
+                  <div
+                    className={`flex flex-1 min-w-0 items-center gap-3.5 ${isEnabled ? "" : "opacity-45 grayscale"}`}
+                    style={{
+                      transition:
+                        "opacity 200ms cubic-bezier(0.23,1,0.32,1), filter 200ms cubic-bezier(0.23,1,0.32,1)",
+                    }}
+                  >
+                    <div
+                      className={`w-8.5 h-8.5 rounded-lg flex items-center justify-center shrink-0 ${
+                        isRunning
+                          ? "bg-accent text-white"
+                          : "bg-chip border border-line-strong text-fg-2"
+                      }`}
+                    >
+                      <FolderIcon size={16} />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div
+                        className="font-mono font-medium truncate select-text"
+                        title={f.path}
+                      >
+                        {f.path}
+                      </div>
+                      <div
+                        className="text-[11px] text-muted mt-0.75 truncate"
+                        title={f.excluded.join(", ")}
+                      >
+                        {lastSeenText ? `${scope} · ${lastSeenText}` : scope}
+                      </div>
+                      {(runningNames[key]?.length ?? 0) > 0 && (
+                        <div
+                          className="flex items-center gap-1.5 mt-0.75 text-[11px] text-accent-text min-w-0"
+                          title={runningNames[key].join("\n")}
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-accent shrink-0" />
+                          <span className="font-mono truncate">
+                            {runningNames[key].join(", ")}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {badge && (
+                    <span
+                      className="text-[11px] font-medium bg-chip border border-line-strong text-fg-3 px-2 py-0.5 rounded-full shrink-0 tabular-nums"
+                      title={t("processes.customHzFolderTitle")}
+                    >
+                      {badge}
+                    </span>
+                  )}
+
+                  {isRunning && (
+                    <span className="text-[11px] font-semibold bg-accent-soft border border-accent-line text-accent-text px-2 py-0.5 rounded-full shrink-0">
+                      {t("processes.active")}
+                    </span>
+                  )}
+
+                  <Switch
+                    checked={isEnabled}
+                    onChange={(v) => setEnabledKey(key, v)}
+                    title={t(
+                      isEnabled
+                        ? "processes.pauseTitle"
+                        : "processes.resumeTitle",
+                    )}
+                  />
+
+                  <button
+                    onClick={() => openFolderDialog(f)}
+                    className="btn-icon btn-press"
+                    title={t("processes.editTitle")}
+                    aria-label={t("processes.editTitle")}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+                    </svg>
+                  </button>
+
+                  <button
+                    onClick={() => removeFolder(f)}
                     className="btn-icon btn-press"
                     title={t("processes.removeTitle")}
                     aria-label={t("processes.removeTitle")}
@@ -946,168 +1441,100 @@ export function ProcessList({ config, onChange }: Props) {
               editBackdropPointerStartedOutside.current = false;
             }}
           >
-            <div className="w-full max-w-md mx-4 rounded-xl border border-line-strong bg-well shadow-xl p-5 space-y-4">
-              <h3 className="text-sm font-semibold text-fg">
+            <div
+              className="w-full max-w-md mx-4 rounded-xl border border-line-strong bg-well shadow-xl flex flex-col overflow-hidden"
+              style={{ maxHeight: "calc(100vh - 48px)" }}
+            >
+              <h3 className="shrink-0 px-5 pt-5 pb-3 text-sm font-semibold text-fg">
                 {t("processes.editProcess")}
               </h3>
 
-              <div className="space-y-1">
-                <label className="text-xs text-muted">
-                  {t("processes.processName")}
-                </label>
-                <input
-                  autoFocus={!nameLocked}
-                  type="text"
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  readOnly={nameLocked}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void commitEditDialog();
-                    if (e.key === "Escape") closeEditDialog();
-                  }}
-                  placeholder={t(platformKey("processes.namePlaceholder"))}
-                  className={`w-full px-3 py-2 bg-surface border border-line-strong rounded-lg
-                           text-sm font-mono text-fg outline-none
-                           focus:border-accent-line transition-all ${
-                             nameLocked ? "cursor-not-allowed opacity-75" : ""
-                           }`}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs text-muted">
-                  {t("processes.pathFilter")}
-                </label>
-                <div className="flex gap-2">
+              <div className="flex-1 min-h-0 overflow-y-auto px-5 py-1 space-y-4">
+                <div className="space-y-1">
+                  <label className="text-xs text-muted">
+                    {t("processes.processName")}
+                  </label>
                   <input
+                    autoFocus={!nameLocked}
                     type="text"
-                    value={editPath}
-                    onChange={(e) => handleEditPathChange(e.target.value)}
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    readOnly={nameLocked}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") void commitEditDialog();
                       if (e.key === "Escape") closeEditDialog();
                     }}
-                    placeholder={t(platformKey("processes.pathPlaceholder"))}
-                    className={`flex-1 px-3 py-2 bg-surface border rounded-lg
+                    placeholder={t(platformKey("processes.namePlaceholder"))}
+                    className={`w-full px-3 py-2 bg-surface border border-line-strong rounded-lg
+                           text-sm font-mono text-fg outline-none
+                           focus:border-accent-line transition-all ${
+                             nameLocked ? "cursor-not-allowed opacity-75" : ""
+                           }`}
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs text-muted">
+                    {t("processes.pathFilter")}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={editPath}
+                      onChange={(e) => handleEditPathChange(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void commitEditDialog();
+                        if (e.key === "Escape") closeEditDialog();
+                      }}
+                      placeholder={t(platformKey("processes.pathPlaceholder"))}
+                      className={`flex-1 px-3 py-2 bg-surface border rounded-lg
                              text-xs font-mono text-fg-3 placeholder-faint outline-none
                              focus:ring-2 transition-all ${
                                editPathError
                                  ? "border-accent-line focus:border-accent-line"
                                  : "border-line-strong focus:border-accent-line"
                              }`}
-                  />
-                  <button
-                    onClick={() =>
-                      void browseExe((path, filename) => {
-                        handleEditPathChange(path);
-                        if (filename) setEditName(filename);
-                      })
-                    }
-                    title={t(platformKey("processes.browseExeTitle"))}
-                    className="px-3 py-2 rounded-lg border border-line-strong bg-surface text-muted hover:bg-chip transition-colors btn-press"
-                  >
-                    <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                      <path
-                        d="M1.5 2.5h5l1.5 1.5H12.5v8H1.5z"
-                        stroke="currentColor"
-                        strokeWidth="1.2"
-                        strokeLinejoin="round"
-                      />
-                      <path
-                        d="M7 7v3.5M5.5 9H8.5"
-                        stroke="currentColor"
-                        strokeWidth="1.2"
-                        strokeLinecap="round"
-                      />
-                    </svg>
-                  </button>
+                    />
+                    <button
+                      onClick={() =>
+                        void browseExe((path, filename) => {
+                          handleEditPathChange(path);
+                          if (filename) setEditName(filename);
+                        })
+                      }
+                      title={t(platformKey("processes.browseExeTitle"))}
+                      className="px-3 py-2 rounded-lg border border-line-strong bg-surface text-muted hover:bg-chip transition-colors btn-press"
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 14 14"
+                        fill="none"
+                      >
+                        <path
+                          d="M1.5 2.5h5l1.5 1.5H12.5v8H1.5z"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                          strokeLinejoin="round"
+                        />
+                        <path
+                          d="M7 7v3.5M5.5 9H8.5"
+                          stroke="currentColor"
+                          strokeWidth="1.2"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                  {editPathError && (
+                    <p className="text-xs text-accent-text">{editPathError}</p>
+                  )}
                 </div>
-                {editPathError && (
-                  <p className="text-xs text-accent-text">{editPathError}</p>
-                )}
+
+                {renderMonitorOverrides(t("processes.monitorsHint"))}
               </div>
 
-              <div className="space-y-2 pt-1">
-                <div>
-                  <div className="text-xs font-semibold text-fg-2">
-                    {t("processes.monitorsTitle")}
-                  </div>
-                  <div className="text-xs text-muted">
-                    {t("processes.monitorsHint")}
-                  </div>
-                </div>
-                {monitors === null ? (
-                  <p className="text-xs text-muted italic">
-                    {t("processes.monitorsLoading")}
-                  </p>
-                ) : (
-                  (() => {
-                    const nums = buildDisplayNums(monitors);
-                    return [...monitors]
-                      .sort(
-                        (a, b) =>
-                          (nums.get(a.device_name) ?? 0) -
-                          (nums.get(b.device_name) ?? 0),
-                      )
-                      .map((mon) => {
-                        const dev = mon.device_name;
-                        const profile = config.monitors[dev];
-                        const value = overrideToValue(editOverrides[dev]);
-                        const rates = supportedHz[dev]?.length
-                          ? supportedHz[dev]
-                          : [mon.max_hz];
-                        const options = [
-                          {
-                            value: GLOBAL,
-                            label: profile?.enabled
-                              ? t("processes.hzGlobal", { hz: profile.game_hz })
-                              : t("processes.hzGlobalOff"),
-                          },
-                          { value: KEEP, label: t("processes.hzKeep") },
-                          ...[...rates]
-                            .sort((a, b) => b - a)
-                            .map((hz) => ({
-                              value: String(hz),
-                              label: `${hz} Hz`,
-                            })),
-                        ];
-                        return (
-                          <div
-                            key={dev}
-                            className="flex items-center gap-3 rounded-lg border border-line-subtle bg-surface px-3 py-2"
-                          >
-                            <div
-                              className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
-                                value !== KEEP &&
-                                (value !== GLOBAL || profile?.enabled)
-                                  ? "bg-accent text-white"
-                                  : "bg-chip border border-line-strong text-muted"
-                              }`}
-                            >
-                              {nums.get(dev)}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-semibold text-fg truncate">
-                                {mon.friendly_name}
-                              </div>
-                              <div className="text-[11px] text-muted truncate">
-                                {getMonitorLabel(mon, monitors, t)} ·{" "}
-                                {t("monitor.upTo", { hz: mon.max_hz })}
-                              </div>
-                            </div>
-                            <CustomSelect
-                              value={value}
-                              options={options}
-                              onChange={(v) => setEditOverride(dev, v)}
-                            />
-                          </div>
-                        );
-                      });
-                  })()
-                )}
-              </div>
-
-              <div className="flex gap-2 pt-1">
+              <div className="shrink-0 flex gap-2 px-5 pt-3 pb-5 border-t border-line-subtle">
                 <button
                   onClick={closeEditDialog}
                   className="flex-1 py-2 border border-line-strong text-fg-3 text-sm rounded-lg hover:bg-chip transition-colors btn-press"
@@ -1120,6 +1547,116 @@ export function ProcessList({ config, onChange }: Props) {
                   className="flex-1 py-2 btn-accent text-sm font-semibold rounded-lg transition-colors btn-press"
                 >
                   {t("processes.save")}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Folder edit dialog */}
+      {editFolder &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
+            onPointerDown={(e) =>
+              handleBackdropPointerDown(e, editBackdropPointerStartedOutside)
+            }
+            onPointerUp={(e) =>
+              handleBackdropPointerUp(
+                e,
+                editBackdropPointerStartedOutside,
+                closeFolderDialog,
+              )
+            }
+            onPointerCancel={() => {
+              editBackdropPointerStartedOutside.current = false;
+            }}
+          >
+            <div
+              className="w-full max-w-md mx-4 rounded-xl border border-line-strong bg-well shadow-xl flex flex-col overflow-hidden"
+              style={{ maxHeight: "calc(100vh - 48px)" }}
+            >
+              <h3 className="shrink-0 px-5 pt-5 pb-3 text-sm font-semibold text-fg">
+                {t(
+                  folderIsNew
+                    ? "processes.addFolderTitle"
+                    : "processes.editFolder",
+                )}
+              </h3>
+
+              <div className="flex-1 min-h-0 overflow-y-auto px-5 py-1 space-y-4">
+                <div className="space-y-1">
+                  <label className="text-xs text-muted">
+                    {t("processes.folderPath")}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={editFolderPath}
+                      onChange={(e) => {
+                        setEditFolderPath(e.target.value);
+                        setEditFolderError("");
+                      }}
+                      onBlur={() => {
+                        const path = normalizeFolder(editFolderPath);
+                        if (path && path !== folderScan?.path) scanFolder(path);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitFolderDialog();
+                        if (e.key === "Escape") closeFolderDialog();
+                      }}
+                      className={`flex-1 min-w-0 px-3 py-2 bg-surface border rounded-lg
+                             text-xs font-mono text-fg-3 outline-none transition-all ${
+                               editFolderError
+                                 ? "border-accent-line"
+                                 : "border-line-strong focus:border-accent-line"
+                             }`}
+                    />
+                    <button
+                      onClick={() =>
+                        void browseFolder().then((path) => {
+                          if (path) {
+                            setEditFolderPath(path);
+                            setEditFolderError("");
+                            scanFolder(path);
+                          }
+                        })
+                      }
+                      title={t("processes.browseFolderTitle")}
+                      className="px-3 py-2 rounded-lg border border-line-strong bg-surface text-muted hover:bg-chip transition-colors btn-press"
+                    >
+                      <FolderIcon size={14} />
+                    </button>
+                  </div>
+                  {editFolderError && (
+                    <p className="text-xs text-accent-text">
+                      {editFolderError}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-muted">
+                    {t("processes.folderHint")}
+                  </p>
+                </div>
+
+                {renderFolderExes()}
+
+                {renderMonitorOverrides(t("processes.folderMonitorsHint"))}
+              </div>
+
+              <div className="shrink-0 flex gap-2 px-5 pt-3 pb-5 border-t border-line-subtle">
+                <button
+                  onClick={closeFolderDialog}
+                  className="flex-1 py-2 border border-line-strong text-fg-3 text-sm rounded-lg hover:bg-chip transition-colors btn-press"
+                >
+                  {t("processes.cancel")}
+                </button>
+                <button
+                  onClick={commitFolderDialog}
+                  disabled={!editFolderPath.trim()}
+                  className="flex-1 py-2 btn-accent text-sm font-semibold rounded-lg transition-colors btn-press"
+                >
+                  {t(folderIsNew ? "processes.add" : "processes.save")}
                 </button>
               </div>
             </div>

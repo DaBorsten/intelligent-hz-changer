@@ -24,6 +24,86 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(windows)]
 pub fn extract_icon_base64(exe_path: &str) -> Option<String> {
     unsafe { extract_icon_base64_inner(exe_path) }
+        .or_else(|| appx::logo_base64(std::path::Path::new(exe_path)))
+}
+
+/// Packaged (MSIX/Store) apps often ship executables without an embedded icon;
+/// their logos are loose PNGs in the package folder, named by the manifest.
+#[cfg(windows)]
+mod appx {
+    use base64::Engine;
+    use std::path::{Component, Path, PathBuf};
+
+    const MAX_LOGO_BYTES: u64 = 1024 * 1024;
+    /// How far above the exe to look for the package root — games often keep
+    /// their executable in a subfolder.
+    const MAX_DEPTH: usize = 4;
+
+    pub fn logo_base64(exe: &Path) -> Option<String> {
+        let (root, manifest) = exe.ancestors().skip(1).take(MAX_DEPTH).find_map(|dir| {
+            let text = std::fs::read_to_string(dir.join("AppxManifest.xml")).ok()?;
+            Some((dir.to_path_buf(), text))
+        })?;
+        let logo = manifest_logo(&manifest)?;
+        let file = best_variant(&root.join(logo))?;
+        if std::fs::metadata(&file).ok()?.len() > MAX_LOGO_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(&file).ok()?;
+        Some(format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ))
+    }
+
+    /// The manifest's logo path, preferring the small square tile (what the
+    /// taskbar and Start list show). Paths escaping the package are refused.
+    pub fn manifest_logo(xml: &str) -> Option<PathBuf> {
+        let attr = |name: &str| {
+            let start = xml.find(&format!("{name}=\""))? + name.len() + 2;
+            Some(&xml[start..start + xml[start..].find('"')?])
+        };
+        let element = || {
+            let start = xml.find("<Logo>")? + "<Logo>".len();
+            Some(&xml[start..start + xml[start..].find('<')?])
+        };
+        let raw = attr("Square44x44Logo")
+            .or_else(|| attr("Square150x150Logo"))
+            .or_else(element)?
+            .trim();
+        let path = PathBuf::from(raw.replace('/', "\\"));
+        let safe = !raw.is_empty()
+            && path.components().all(|c| matches!(c, Component::Normal(_)))
+            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        safe.then_some(path)
+    }
+
+    /// Resource qualifiers turn `Logo.png` into files like
+    /// `Logo.scale-200.png` or `Logo.altform-unplated_targetsize-256.png`; the
+    /// plain name may not exist at all. Picks the largest file — the highest
+    /// resolution — skipping high-contrast and light-theme variants.
+    pub fn best_variant(logo: &Path) -> Option<PathBuf> {
+        let dir = logo.parent()?;
+        let stem = logo.file_stem()?.to_str()?.to_lowercase();
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_lowercase();
+                let qualifiers = name.strip_suffix(".png")?.strip_prefix(&stem)?;
+                let ok = qualifiers.is_empty()
+                    || (qualifiers.starts_with('.')
+                        && !qualifiers.contains("contrast-")
+                        && !qualifiers.contains("lightunplated"));
+                if !ok {
+                    return None;
+                }
+                let meta = entry.metadata().ok()?;
+                meta.is_file().then(|| (meta.len(), entry.path()))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, path)| path)
+    }
 }
 
 /// Linux binaries carry no embedded icon, so the icon has to be looked up
@@ -738,6 +818,43 @@ mod tests {
         }
         assert_eq!(adler, (b << 16) | a);
     }
+
+    #[test]
+    fn manifest_logo_prefers_small_tile_and_refuses_escapes() {
+        use appx::manifest_logo;
+        let xml = r#"<Logo>Store.png</Logo><uap:VisualElements Square150x150Logo="Big.png" Square44x44Logo="Assets/Small.png"/>"#;
+        assert_eq!(manifest_logo(xml), Some(PathBuf::from("Assets\\Small.png")));
+        assert_eq!(
+            manifest_logo(r#"<Logo>Store.png</Logo> Square150x150Logo="Big.png""#),
+            Some(PathBuf::from("Big.png"))
+        );
+        assert_eq!(manifest_logo("<Logo> Store.png </Logo>"), Some(PathBuf::from("Store.png")));
+        assert_eq!(manifest_logo(r#"Square44x44Logo="..\x.png""#), None);
+        assert_eq!(manifest_logo(r#"Square44x44Logo="C:\x.png""#), None);
+        assert_eq!(manifest_logo(r#"Square44x44Logo="x.exe""#), None);
+        assert_eq!(manifest_logo("<Package/>"), None);
+    }
+
+    #[test]
+    fn best_variant_takes_largest_non_contrast_file() {
+        let dir = std::env::temp_dir().join(format!("ihz-appx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, len: usize| std::fs::write(dir.join(name), vec![0u8; len]).unwrap();
+        write("Small.png", 10);
+        write("Small.scale-200.png", 20);
+        write("Small.altform-unplated_targetsize-256.png", 30);
+        write("Small.contrast-black.png", 99);
+        write("Small.altform-lightunplated.png", 99);
+        write("SmallerThing.png", 99);
+        let best = appx::best_variant(&dir.join("Small.png"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            best.unwrap().file_name().unwrap(),
+            "Small.altform-unplated_targetsize-256.png"
+        );
+    }
+
+    use std::path::PathBuf;
 
     #[test]
     fn large_images_split_into_multiple_stored_blocks() {

@@ -16,6 +16,8 @@ import { onHzChanged, useHzStatus } from "../useHzStatus";
 interface Props {
   monitorName: string;
   watchedProcesses: WatchedProcess[];
+  /** Counted in the running total; listed only in the processes tab. */
+  watchedFolders: number;
   gameHz?: number;
   active: boolean;
 }
@@ -53,6 +55,7 @@ function saveIconToCache(name: string, icon: string) {
 export function StatusView({
   monitorName,
   watchedProcesses,
+  watchedFolders,
   gameHz,
   active,
 }: Props) {
@@ -330,11 +333,11 @@ export function StatusView({
             <span className="text-xs text-muted">
               {t("status.runningOf", {
                 running: runningProcesses.length,
-                total: watchedProcesses.length,
+                total: watchedProcesses.length + watchedFolders,
               })}
             </span>
           </div>
-          {watchedProcesses.length === 0 ? (
+          {watchedProcesses.length + watchedFolders === 0 ? (
             <p className="text-xs text-muted italic px-4 pb-4">
               {t("status.noProcesses")}
             </p>
@@ -456,8 +459,7 @@ export function StatusView({
           filteredLog.map((entry, i) => {
             // Backend reasons lead with the process name; that part reads as code.
             const verb =
-              entry.process_name &&
-              entry.message.startsWith(entry.process_name)
+              entry.process_name && entry.message.startsWith(entry.process_name)
                 ? entry.message.slice(entry.process_name.length)
                 : null;
             return (

@@ -15,6 +15,7 @@ type Tab = "status" | "processes" | "monitor" | "settings";
 
 const DEFAULT_CONFIG: WatchConfig = {
   watched_processes: [],
+  watched_folders: [],
   monitors: {},
   disabled_processes: [],
   process_overrides: {},
@@ -248,6 +249,7 @@ export default function App() {
               <StatusView
                 monitorName={statusMonitor(config)}
                 watchedProcesses={config.watched_processes}
+                watchedFolders={config.watched_folders.length}
                 gameHz={config.monitors[statusMonitor(config)]?.game_hz}
                 active={active}
               />
