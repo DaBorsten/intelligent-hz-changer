@@ -21,8 +21,8 @@ export function Switch({
         e.stopPropagation();
         onChange(!checked);
       }}
-      className={`relative inline-flex items-center rounded-full shrink-0 p-0.5 btn-press ${
-        large ? "w-9 h-5" : "w-8 h-4.5"
+      className={`relative inline-flex items-center rounded-full shrink-0 p-[3px] btn-press ${
+        large ? "w-10 h-5.5" : "w-9 h-5"
       } ${checked ? "bg-accent" : "bg-switch-off"}`}
       style={{
         transition:
@@ -32,7 +32,7 @@ export function Switch({
       <span
         className={`block bg-white rounded-full ${large ? "w-4 h-4" : "w-3.5 h-3.5"}`}
         style={{
-          transform: checked ? `translateX(${large ? 16 : 14}px)` : undefined,
+          transform: checked ? `translateX(${large ? 18 : 16}px)` : undefined,
           transition: "transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1)",
         }}
       />
