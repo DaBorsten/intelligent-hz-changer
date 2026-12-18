@@ -2,4 +2,6 @@
 # Only allow packages that have been published for at least 1 day.
 # This protects against supply-chain attacks via freshly published malicious packages.
 minimumReleaseAge = 86400
+# TypeScript is exempt so the newest release can always be installed right away.
+minimumReleaseAgeExcludes = ["typescript"]
 linker = "isolated"
