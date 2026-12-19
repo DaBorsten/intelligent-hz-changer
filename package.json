@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "bun check && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "lint": "oxlint src/",
+    "lint": "bun lint --no-script src/",
     "format": "bun fmt src/",
     "bump": "bun scripts/bump.ts"
   },
@@ -38,7 +38,6 @@
     "autoprefixer": "^10.7.1",
     "i18next-cli": "^1.98.0",
     "oxc-transform-react": "^0.163.0",
-    "oxlint": "^1.98.0",
     "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
