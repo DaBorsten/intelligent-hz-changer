@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "intelligent-hz-changer"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64 0.22.1",
  "gtk",
@@ -1889,7 +1889,9 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "webview2-com",
  "windows 0.58.0",
+ "windows-core 0.62.2",
  "wmi",
  "zbus 5.19.0",
 ]

@@ -1,3 +1,4 @@
+import { loadIconCache, saveIconToCache } from "../iconCache";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -12,6 +13,7 @@ import type {
 import { wpKey, wpName } from "../types";
 import { deviceTag } from "../monitors";
 import { onHzChanged, useHzStatus } from "../useHzStatus";
+import { visibleInterval } from "../visibleInterval";
 
 interface Props {
   monitorName: string;
@@ -20,36 +22,6 @@ interface Props {
   watchedFolders: number;
   gameHz?: number;
   active: boolean;
-}
-
-const ICON_CACHE_KEY = "hz-process-icons";
-
-function loadIconCache(): Record<string, string | undefined> {
-  try {
-    const parsed: unknown = JSON.parse(
-      localStorage.getItem(ICON_CACHE_KEY) ?? "{}",
-    );
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    return Object.fromEntries(
-      Object.entries(parsed).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string",
-      ),
-    );
-  } catch {
-    return {};
-  }
-}
-
-function saveIconToCache(name: string, icon: string) {
-  const cache = loadIconCache();
-  cache[name] = icon;
-  try {
-    localStorage.setItem(ICON_CACHE_KEY, JSON.stringify(cache));
-  } catch {
-    // Cache writes are best-effort; private mode or quota limits can fail here.
-  }
 }
 
 export function StatusView({
@@ -184,10 +156,7 @@ export function StatusView({
   );
 
   // Keep the sparkline's right edge moving even while Hz holds steady.
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 5000);
-    return () => clearInterval(id);
-  }, []);
+  useEffect(() => visibleInterval(() => setNow(Date.now()), 5000), []);
 
   useEffect(() => {
     if (!monitorName) return;

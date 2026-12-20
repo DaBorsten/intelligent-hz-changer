@@ -146,6 +146,9 @@ fn scan_once(state: &Arc<WatchState>, app: &tauri::AppHandle) {
     let mut path_cache = EXE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     if folders.is_empty() {
         *path_cache = None;
+        if cfg.watched_processes.is_empty() && !state.is_any_running() {
+            return;
+        }
     }
 
     // Almost every process is irrelevant: names are compared as the raw UTF-16
@@ -175,9 +178,11 @@ fn scan_once(state: &Arc<WatchState>, app: &tauri::AppHandle) {
             cache.insert(pid, (name.to_vec(), exe));
         }
         let exe = &cache[&pid].1;
-        if !exe.is_empty() {
+        // Most cached paths are outside every watched folder.
+        let mut enclosing = folders.iter().filter(|f| f.encloses(exe)).peekable();
+        if !exe.is_empty() && enclosing.peek().is_some() {
             let name = String::from_utf16_lossy(name);
-            if folders.iter().any(|f| f.matches(&name, exe)) {
+            if enclosing.any(|f| !f.excludes(&name, exe)) {
                 candidates.push((pid, name, Some(exe.clone())));
             }
         }
@@ -433,6 +438,9 @@ fn scan_once(state: &Arc<WatchState>, app: &tauri::AppHandle) {
     let _scan = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if cfg.watched_processes.is_empty() && cfg.watched_folders.is_empty() && !state.is_any_running() {
+        return;
+    }
     // Processes already counted as running need no second look.
     let tracked: HashSet<u32> = state.running_pids().into_iter().collect();
     // An unreadable /proc says nothing about what is running; acting on it

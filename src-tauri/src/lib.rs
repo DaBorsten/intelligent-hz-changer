@@ -933,7 +933,39 @@ pub fn run_overlay_if_requested() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.on_window_event(|window, event| {
+        let tauri::WindowEvent::Focused(focused) = event else {
+            return;
+        };
+        if window.label() != "main" {
+            return;
+        }
+        if let Some(view) = window.get_webview_window("main") {
+            let focused = *focused;
+            let _ = view.with_webview(move |platform| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::{
+                    ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                };
+                use windows_core::Interface;
+                // Older runtimes may lack this optional interface. Keep COM calls on the UI thread.
+                unsafe {
+                    if let Ok(core) = platform.controller().CoreWebView2() {
+                        if let Ok(view) = core.cast::<ICoreWebView2_19>() {
+                            let _ = view.SetMemoryUsageTargetLevel(if focused {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                            } else {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    });
+    builder
         .setup(|app| {
             use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
             use tauri::tray::TrayIconBuilder;

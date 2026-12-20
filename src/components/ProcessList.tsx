@@ -1,3 +1,4 @@
+import { loadIconCache, saveIconToCache } from "../iconCache";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -52,9 +53,6 @@ interface RunningProcess {
   has_window: boolean;
 }
 
-const ICON_CACHE_KEY = "hz-process-icons";
-const ICON_CACHE_MAX = 100;
-
 function filenameFromPath(path: string): string {
   return path.replace(/\\/g, "/").split("/").pop() ?? "";
 }
@@ -65,40 +63,6 @@ function normalizeFolder(path: string): string {
   const trimmed = path.trim();
   const stripped = trimmed.replace(/[\\/]+$/, "");
   return /^[a-zA-Z]:$/.test(stripped) ? `${stripped}\\` : stripped || trimmed;
-}
-
-function loadIconCache(): Record<string, string | null> {
-  try {
-    const parsed: unknown = JSON.parse(
-      localStorage.getItem(ICON_CACHE_KEY) ?? "{}",
-    );
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    return Object.fromEntries(
-      Object.entries(parsed).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string",
-      ),
-    );
-  } catch {
-    return {};
-  }
-}
-
-function saveIconToCache(name: string, icon: string) {
-  const cache = loadIconCache();
-  cache[name] = icon;
-  const keys = Object.keys(cache);
-  if (keys.length > ICON_CACHE_MAX) {
-    for (const stale of keys.slice(0, keys.length - ICON_CACHE_MAX)) {
-      delete cache[stale];
-    }
-  }
-  try {
-    localStorage.setItem(ICON_CACHE_KEY, JSON.stringify(cache));
-  } catch {
-    // Cache writes are best-effort; private mode or quota limits can fail here.
-  }
 }
 
 /** Select value for "use the monitor's global setting". */
@@ -244,32 +208,38 @@ export function ProcessList({ config, onChange }: Props) {
     }
   }, [processes, processIcons]);
 
+  const pickerGeneration = useRef(0);
+
+  const pickerScroll = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const requested = useRef(new Set<string>());
+
+  function closePicker() {
+    requested.current.clear();
+    setScrollTop(0);
+    pickerGeneration.current++;
+    setPickerOpen(false);
+    setPickerIcons({});
+    setPickerList([]);
+  }
+
   function openPicker() {
+    const generation = ++pickerGeneration.current;
     setPickerOpen(true);
     setPickerSearch("");
     setPickerLoading(true);
     invoke<RunningProcess[]>("get_running_processes_with_paths")
       .then((list) => {
+        if (generation !== pickerGeneration.current) return;
         setPickerList(list);
-        const cache = loadIconCache();
-        for (const rp of list) {
-          const key = rp.name.toLowerCase();
-          if (pickerIcons[key] || cache[key]) continue;
-          invoke<string | null>("get_process_icon", {
-            processName: rp.name,
-            exePath: rp.path ?? undefined,
-          })
-            .then((icon) => {
-              if (icon) {
-                saveIconToCache(key, icon);
-                setPickerIcons((prev) => ({ ...prev, [key]: icon }));
-              }
-            })
-            .catch(() => undefined);
-        }
+        setPickerIcons(loadIconCache());
       })
-      .catch(() => setPickerList([]))
-      .finally(() => setPickerLoading(false));
+      .catch(() => {
+        if (generation === pickerGeneration.current) setPickerList([]);
+      })
+      .finally(() => {
+        if (generation === pickerGeneration.current) setPickerLoading(false);
+      });
   }
 
   // ponytail: always use path when available — does NOT close picker
@@ -599,6 +569,59 @@ export function ProcessList({ config, onChange }: Props) {
             items: filteredPicker.filter((p) => !p.has_window),
           },
         ].filter((g) => g.items.length > 0);
+  // Keep the sticky headers mounted and reserve the full scroll height.
+  const rowHeight = 56;
+  const headerHeight = 36;
+  const [viewport, setViewport] = useState(() => window.innerHeight);
+  useEffect(() => {
+    const element = pickerScroll.current;
+    if (!pickerOpen || !element) return;
+    const observer = new ResizeObserver(([entry]) =>
+      setViewport(entry.contentRect.height),
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [pickerOpen]);
+  const visibleGroups = pickerGroups.map((group, index) => {
+    const offset =
+      (group.label ? headerHeight : 0) +
+      (index ? headerHeight + pickerGroups[0].items.length * rowHeight : 0);
+    const start = Math.min(
+      group.items.length,
+      Math.max(0, Math.floor((scrollTop - offset) / rowHeight) - 4),
+    );
+    const end = Math.min(
+      group.items.length,
+      Math.max(
+        start,
+        Math.ceil((scrollTop + viewport - offset) / rowHeight) + 4,
+      ),
+    );
+    return { ...group, start, end, rows: group.items.slice(start, end) };
+  });
+
+  useEffect(() => {
+    const generation = pickerGeneration.current;
+    for (const group of visibleGroups) {
+      for (const rp of group.rows) {
+        const key = rp.name.toLowerCase();
+        if (pickerIcons[key] || requested.current.has(key)) continue;
+        requested.current.add(key);
+        invoke<string | null>("get_process_icon", {
+          processName: rp.name,
+          exePath: rp.path ?? undefined,
+        })
+          .then((icon) => {
+            if (icon && generation === pickerGeneration.current) {
+              saveIconToCache(key, icon);
+              setPickerIcons((prev) => ({ ...prev, [key]: icon }));
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+  }, [visibleGroups, pickerIcons]);
+
   // A Windows process is always named after its exe, so picking a path fully
   // determines the name. Linux reports `comm`, which can differ from the file's
   // basename (shell scripts, Proton-wrapped games), so the name stays editable.
@@ -888,7 +911,7 @@ export function ProcessList({ config, onChange }: Props) {
               const name = wpName(wp);
               const path = typeof wp === "string" ? null : wp.path;
               const iconKey = name.toLowerCase();
-              const icon = processIcons[iconKey];
+              const icon = processIcons[iconKey] ?? loadIconCache()[iconKey];
               const isRunning = runningKeys.some((r) => r === key);
               const isEnabled = !disabled.includes(key);
               const badge = overrideBadge(
@@ -1193,7 +1216,7 @@ export function ProcessList({ config, onChange }: Props) {
               handleBackdropPointerUp(
                 e,
                 pickerBackdropPointerStartedOutside,
-                () => setPickerOpen(false),
+                closePicker,
               )
             }
             onPointerCancel={() => {
@@ -1214,7 +1237,7 @@ export function ProcessList({ config, onChange }: Props) {
                   </p>
                 </div>
                 <button
-                  onClick={() => setPickerOpen(false)}
+                  onClick={closePicker}
                   className="w-6 h-6 flex items-center justify-center text-muted hover:text-fg rounded transition-colors ml-2 shrink-0"
                 >
                   <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
@@ -1254,16 +1277,25 @@ export function ProcessList({ config, onChange }: Props) {
                     autoFocus
                     type="text"
                     value={pickerSearch}
-                    onChange={(e) => setPickerSearch(e.target.value)}
+                    onChange={(e) => {
+                      pickerScroll.current?.scrollTo(0, 0);
+                      setScrollTop(0);
+                      setPickerSearch(e.target.value);
+                    }}
                     onKeyDown={(e) => {
-                      if (e.key === "Escape") setPickerOpen(false);
+                      if (e.key === "Escape") closePicker();
                     }}
                     placeholder={t("processes.pickerSearch")}
                     className="w-full pl-8 pr-3 py-2 text-xs rounded-lg bg-well border border-line-strong text-fg placeholder-faint outline-none focus:border-accent-line transition-all"
                   />
                 </div>
               </div>
-              <div className="overflow-y-auto flex-1">
+              <div
+                ref={pickerScroll}
+                onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+                className="overflow-y-auto flex-1"
+                style={{ overflowAnchor: "none" }}
+              >
                 {pickerLoading ? (
                   <p className="text-xs text-muted text-center py-6">
                     {t("processes.loading")}
@@ -1273,29 +1305,31 @@ export function ProcessList({ config, onChange }: Props) {
                     {t("processes.noRunning")}
                   </p>
                 ) : (
-                  pickerGroups.map((group) => (
+                  visibleGroups.map((group) => (
                     <div key={group.label ?? "all"}>
                       {group.label && (
-                        <div className="sticky top-0 z-10 px-4 pt-3 pb-1.5 bg-surface text-[10.5px] font-semibold uppercase tracking-wider text-muted flex items-center gap-2">
+                        <div
+                          style={{ height: headerHeight }}
+                          className="sticky top-0 z-10 px-4 pt-3 pb-1.5 bg-surface text-[10.5px] font-semibold uppercase tracking-wider text-muted flex items-center gap-2"
+                        >
                           {group.label}
                           <span className="font-mono normal-case tracking-normal text-faint">
                             {group.items.length}
                           </span>
                         </div>
                       )}
-                      {group.items.map((rp) => {
+                      <div style={{ height: group.start * rowHeight }} />
+                      {group.rows.map((rp) => {
                         const alreadyAdded = processes.some(
                           (p) =>
                             wpName(p).toLowerCase() === rp.name.toLowerCase(),
                         );
                         const iconKey = rp.name.toLowerCase();
-                        const icon =
-                          pickerIcons[iconKey] ??
-                          loadIconCache()[iconKey] ??
-                          null;
+                        const icon = pickerIcons[iconKey] ?? null;
                         return (
                           <div
                             key={rp.name}
+                            style={{ height: rowHeight }}
                             className="flex items-center gap-3 px-4 py-2.5 hover:bg-chip transition-colors"
                           >
                             <div
@@ -1413,6 +1447,11 @@ export function ProcessList({ config, onChange }: Props) {
                           </div>
                         );
                       })}
+                      <div
+                        style={{
+                          height: (group.items.length - group.end) * rowHeight,
+                        }}
+                      />
                     </div>
                   ))
                 )}

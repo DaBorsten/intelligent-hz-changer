@@ -371,7 +371,7 @@ impl WatchedFolder {
 
     /// True if `exe_path` lies anywhere below this folder. Case and separator
     /// style don't matter; `C:\Games` does not enclose `C:\GamesOld\x.exe`.
-    fn encloses(&self, exe_path: &str) -> bool {
+    pub(crate) fn encloses(&self, exe_path: &str) -> bool {
         let root = self.root();
         if root.is_empty() {
             return false;
@@ -391,7 +391,7 @@ impl WatchedFolder {
     }
 
     /// True if the process is excluded, by its own name or its file's.
-    fn excludes(&self, proc_name: &str, exe_path: &str) -> bool {
+    pub(crate) fn excludes(&self, proc_name: &str, exe_path: &str) -> bool {
         let file = exe_path.rsplit(['/', '\\']).next().unwrap_or("");
         self.excluded
             .iter()
