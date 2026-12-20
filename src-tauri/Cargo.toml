@@ -63,3 +63,8 @@ linker_messages = "allow"
 codegen-units = 1
 lto = true
 strip = true
+
+# GTK 3 requires glib 0.18. Remove when the Linux stack uses glib >= 0.20.
+# RUSTSEC-2024-0429: https://github.com/gtk-rs/gtk-rs-core/pull/1343
+[patch.crates-io]
+glib = { path = "vendor/glib-0.18.5" }
